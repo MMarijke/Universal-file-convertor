@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import io
+import time
+from pathlib import Path
+from typing import Callable
+
+import pytest
+
+from fileconv.config import Settings
+from fileconv.converters.docx_pdf import find_soffice
+
+HAS_SOFFICE = find_soffice(Settings()) is not None
+needs_soffice = pytest.mark.skipif(not HAS_SOFFICE, reason="LibreOffice (soffice) is not installed")
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return Settings(
+        max_upload_mb=5,
+        max_concurrency=2,
+        conversion_timeout_seconds=60,
+        task_ttl_seconds=600,
+        work_dir=str(tmp_path / "work"),
+    )
+
+
+# --------------------------------------------------------------------------- sample files
+@pytest.fixture
+def csv_file(tmp_path: Path) -> Path:
+    p = tmp_path / "people.csv"
+    p.write_text('id,name,score,active\n1,Ann,3.5,true\n2,"Bob, Jr.",,false\n007,Zoë,10,TRUE\n', encoding="utf-8")
+    return p
+
+
+@pytest.fixture
+def json_file(tmp_path: Path) -> Path:
+    p = tmp_path / "records.json"
+    p.write_text('[{"a":1,"b":{"c":"x","d":[1,2]}},{"a":2,"e":null}]', encoding="utf-8")
+    return p
+
+
+@pytest.fixture
+def md_file(tmp_path: Path) -> Path:
+    p = tmp_path / "report.md"
+    p.write_text(
+        """# Quarterly Report
+
+An intro paragraph with **bold text**, *italic text* and a [link](https://example.com/docs).
+
+## Highlights
+
+- First bullet
+- Second bullet with `inline code`
+- Third bullet
+
+1. Step one
+2. Step two
+
+### Numbers
+
+| Region | Revenue |
+|--------|--------:|
+| North  | 1,200   |
+| South  | 980     |
+
+```python
+def hello():
+    return "world"
+```
+
+Closing paragraph: café, naïve, Zoë.
+""",
+        encoding="utf-8",
+    )
+    return p
+
+
+@pytest.fixture
+def make_image(tmp_path: Path) -> Callable[..., Path]:
+    from PIL import Image, ImageDraw
+
+    def make(name: str = "pic.png", size=(200, 100), mode="RGBA", color=(255, 0, 0, 0), **save_kwargs) -> Path:
+        im = Image.new(mode, size, color)
+        ImageDraw.Draw(im).rectangle((20, 20, 120, 80), fill=(0, 0, 255, 255) if mode == "RGBA" else "blue")
+        path = tmp_path / name
+        im.save(path, **save_kwargs)
+        return path
+
+    return make
+
+
+@pytest.fixture
+def docx_file(tmp_path: Path) -> Path:
+    import docx
+
+    d = docx.Document()
+    d.add_heading("Meeting Notes", 1)
+    d.add_paragraph("Attendees discussed the roadmap and agreed on next steps.")
+    d.add_heading("Actions", 2)
+    for text in ("Ship the API", "Write the docs"):
+        d.add_paragraph(text, style="List Bullet")
+    table = d.add_table(rows=2, cols=2)
+    table.style = "Table Grid"
+    for (r, c), text in {(0, 0): "Owner", (0, 1): "Task", (1, 0): "Ann", (1, 1): "Docs"}.items():
+        table.cell(r, c).text = text
+    path = tmp_path / "notes.docx"
+    d.save(path)
+    return path
+
+
+@pytest.fixture
+def make_pdf(tmp_path: Path) -> Callable[..., Path]:
+    """Build a PDF page by page. Each page is a list of (x, y, text, fontsize, fontname)."""
+    import pymupdf
+
+    pymupdf.no_recommend_layout()
+
+    def make(pages: list[list[tuple]], name: str = "doc.pdf", **tobytes_kwargs) -> Path:
+        doc = pymupdf.open()
+        for items in pages:
+            page = doc.new_page()
+            for x, y, text, size, font in items:
+                page.insert_text((x, y), text, fontsize=size, fontname=font)
+        path = tmp_path / name
+        path.write_bytes(doc.tobytes(**tobytes_kwargs))
+        return path
+
+    return make
+
+
+@pytest.fixture
+def scanned_pdf(tmp_path: Path) -> Path:
+    import pymupdf
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (300, 300), "white").save(buf, "PNG")
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, stream=buf.getvalue())
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(doc.tobytes())
+    return path
+
+
+@pytest.fixture
+def encrypted_pdf(tmp_path: Path) -> Path:
+    import pymupdf
+
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "secret text here")
+    path = tmp_path / "enc.pdf"
+    path.write_bytes(doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="pw123", owner_pw="owner"))
+    return path
+
+
+# --------------------------------------------------------------------------- helpers
+def wait_for(client, task_id: str, timeout: float = 60.0, headers: dict | None = None) -> dict:
+    deadline = time.time() + timeout
+    data: dict = {}
+    while time.time() < deadline:
+        data = client.get(f"/v1/tasks/{task_id}", headers=headers or {}).json()
+        if data["state"] in ("succeeded", "failed", "cancelled"):
+            return data
+        time.sleep(0.1)
+    raise AssertionError(f"task {task_id} did not finish: {data}")
+
+
+@pytest.fixture
+def run_converter(tmp_path: Path, settings: Settings):
+    """Convert in-process and return the output path."""
+    from fileconv import convert_file
+
+    def run(src: Path, target: str, **kwargs) -> Path:
+        out = tmp_path / f"out-{src.stem}.{target}"
+        result = convert_file(src, target, output=out, settings=settings, **kwargs)
+        run.warnings = result.warnings
+        return result.path
+
+    run.warnings = []
+    return run
