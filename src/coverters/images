@@ -1,0 +1,162 @@
+"""Raster image format conversion with Pillow (PNG, JPEG, WebP, GIF, BMP, TIFF)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageColor, ImageOps, ImageSequence, UnidentifiedImageError
+
+from ..errors import ConversionFailedError, CorruptInputError, InvalidOptionError, ValidationError
+from ..options import Option
+from ..pipeline import Context, Converter
+
+IMAGE_FORMATS = ("png", "jpg", "webp", "gif", "bmp", "tiff")
+_PIL_NAME = {"png": "PNG", "jpg": "JPEG", "webp": "WEBP", "gif": "GIF", "bmp": "BMP", "tiff": "TIFF"}
+_MULTI_FRAME_TARGETS = {"gif", "webp", "tiff"}
+_NO_ICC_TARGETS = {"gif", "bmp"}
+_TIFF_COMPRESSION = {"none": "raw", "lzw": "tiff_lzw", "deflate": "tiff_adobe_deflate"}
+_ALPHA_MODES = {"RGBA", "LA", "PA", "RGBa", "La"}
+
+
+def _options_for(target: str) -> tuple[Option, ...]:
+    opts = [
+        Option("max_dimension", "int", 0, "Shrink so neither side exceeds this many pixels (0 = keep size). Never enlarges.", min=0, max=30000),
+    ]
+    if target == "jpg":
+        opts.append(Option("quality", "int", 90, "JPEG quality, 1-100.", min=1, max=100))
+    if target == "webp":
+        opts.append(Option("quality", "int", 85, "WebP quality, 1-100.", min=1, max=100))
+        opts.append(Option("lossless", "bool", False, "Use lossless WebP encoding."))
+    if target in ("jpg", "bmp"):
+        opts.append(Option("background", "str", "#ffffff", "Colour (name or #rrggbb) that transparent areas are flattened onto."))
+    if target == "tiff":
+        opts.append(Option("compression", "choice", "lzw", "TIFF compression.", choices=tuple(_TIFF_COMPRESSION)))
+    if target in _MULTI_FRAME_TARGETS:
+        opts.append(Option("frames", "choice", "first", "Convert only the first frame, or keep every frame of animated / multi-page input.", choices=("first", "all")))
+    return tuple(opts)
+
+
+class ImageConverter(Converter):
+    cost = 1
+    name = "pillow"
+
+    def __init__(self, source: str, target: str) -> None:
+        self.source = source
+        self.target = target
+        self.options = _options_for(target)
+
+    # ------------------------------------------------------------------ decode
+    def convert(self, src: Path, dst: Path, ctx: Context) -> None:
+        o = ctx.options
+        settings = ctx.settings
+        Image.MAX_IMAGE_PIXELS = settings.max_image_pixels * 2  # Pillow hard-fails at 2x this value
+        background = self._background(o.get("background", "#ffffff"))
+        try:
+            with Image.open(src) as im:
+                if im.width * im.height > settings.max_image_pixels:
+                    raise ValidationError(
+                        f"The image is {im.width}x{im.height} ({im.width * im.height / 1e6:.0f} MP); "
+                        f"the limit is {settings.max_image_pixels / 1e6:.0f} MP.",
+                        details={"limit_pixels": settings.max_image_pixels},
+                    )
+                n_frames = 1 if im.format == "MPO" else getattr(im, "n_frames", 1)  # phone JPEGs carry extra previews, not animation
+                keep_all = o.get("frames") == "all" and n_frames > 1
+                if n_frames > 1 and not keep_all:
+                    if self.target in _MULTI_FRAME_TARGETS:
+                        ctx.warn(f"The source has {n_frames} frames; only the first was converted (use frames=all to keep them all).")
+                    else:
+                        ctx.warn(f"The source has {n_frames} frames; {self.target.upper()} holds one image, so only the first was converted.")
+                icc = im.info.get("icc_profile")
+                orig_mode = im.mode
+                loop = im.info.get("loop", 0)
+                frames: list[Image.Image] = []
+                durations: list[int] = []
+                limit = settings.max_image_frames if keep_all else 1
+                if keep_all:  # bound total decoded pixels, not just the frame count
+                    limit = min(limit, max(1, (settings.max_image_pixels * 2) // max(1, im.width * im.height)))
+                for index, frame in enumerate(ImageSequence.Iterator(im)):
+                    if index >= limit:
+                        if keep_all:
+                            ctx.warn(f"Only the first {limit} frames were kept (frame limit).")
+                        break
+                    ctx.check()
+                    durations.append(int(frame.info.get("duration", 100) or 100))
+                    frames.append(self._prepare(ImageOps.exif_transpose(frame), o, background))
+        except ValidationError:
+            raise
+        except (UnidentifiedImageError, Image.DecompressionBombError, SyntaxError, EOFError) as exc:
+            raise CorruptInputError(f"The image could not be decoded: {exc}") from None
+        except (OSError, ValueError) as exc:
+            raise CorruptInputError(f"The image could not be decoded: {exc}") from None
+
+        if not frames:
+            raise CorruptInputError("The image contains no frames.")
+
+        keep_icc = icc if icc and self.target not in _NO_ICC_TARGETS and orig_mode not in ("CMYK", "YCbCr", "LAB") and not orig_mode.startswith("I") else None
+        # ------------------------------------------------------------------ encode
+        kwargs: dict[str, Any] = {}
+        if keep_icc:
+            kwargs["icc_profile"] = keep_icc
+        t = self.target
+        if t == "jpg":
+            kwargs.update(quality=o["quality"], optimize=True)
+        elif t == "png":
+            kwargs.update(optimize=True)
+        elif t == "webp":
+            kwargs.update(quality=o["quality"], lossless=o["lossless"])
+        elif t == "tiff":
+            kwargs.update(compression=_TIFF_COMPRESSION[o["compression"]])
+        elif t == "gif":
+            kwargs.update(optimize=True)
+        if len(frames) > 1:
+            kwargs.update(save_all=True, append_images=frames[1:])
+            if t in ("gif", "webp"):
+                kwargs.update(duration=durations[: len(frames)], loop=loop)
+        try:
+            frames[0].save(dst, format=_PIL_NAME[t], **kwargs)
+        except (OSError, ValueError, KeyError) as exc:
+            raise ConversionFailedError(f"The image could not be written as {t.upper()}: {exc}") from None
+
+    # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _background(value: str) -> tuple[int, int, int]:
+        try:
+            return ImageColor.getrgb(value)[:3]  # type: ignore[return-value]
+        except ValueError:
+            raise InvalidOptionError(f"Option 'background' is not a valid colour: {value!r}.", details={"option": "background"}) from None
+
+    def _prepare(self, im: Image.Image, o: dict[str, Any], background: tuple[int, int, int]) -> Image.Image:
+        t = self.target
+        im = im.copy()
+        maxd = o.get("max_dimension", 0)
+        if maxd and max(im.size) > maxd:
+            im.thumbnail((maxd, maxd), Image.Resampling.LANCZOS)
+
+        has_alpha = im.mode in _ALPHA_MODES or (im.mode == "P" and "transparency" in im.info)
+
+        # 16-bit grayscale only survives in PNG/TIFF; elsewhere scale down to 8-bit.
+        if im.mode.startswith("I;16") and t not in ("png", "tiff"):
+            im = im.point(lambda v: v * (1 / 256.0)).convert("L")
+
+        if t in ("jpg", "bmp"):
+            if has_alpha:
+                rgba = im.convert("RGBA")
+                flat = Image.new("RGBA", rgba.size, (*background, 255))
+                flat.alpha_composite(rgba)
+                return flat.convert("RGB")
+            return im if im.mode in ("RGB", "L") else im.convert("RGB")
+        if t == "png":
+            return im if im.mode in ("1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I") else im.convert("RGBA" if has_alpha else "RGB")
+        if t == "webp":
+            return im if im.mode in ("RGB", "RGBA") else im.convert("RGBA" if has_alpha else "RGB")
+        if t == "gif":
+            return im if im.mode in ("P", "L", "RGB", "RGBA") else im.convert("RGBA" if has_alpha else "RGB")
+        if t == "tiff":
+            return im if im.mode not in ("RGBa", "La", "PA") else im.convert("RGBA")
+        return im
+
+
+def image_converters() -> list[ImageConverter]:
+    """Every ordered pair, including same-format (re-encode / resize / compress)."""
+    return [ImageConverter(s, t) for s in IMAGE_FORMATS for t in IMAGE_FORMATS]
