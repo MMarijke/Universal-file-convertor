@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fileconv</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="top">
+    <h1>fileconv</h1>
+    <p class="lede">Converts files on this machine. Nothing is sent to any other service.</p>
+    <label class="key" id="key-field" hidden>
+      API key
+      <input type="password" id="api-key" autocomplete="off" spellcheck="false">
+    </label>
+  </header>
+
+  <main>
+    <section class="drop" id="drop" tabindex="0" role="button" aria-label="Choose files to convert">
+      <input type="file" id="picker" multiple hidden>
+      <p class="drop-title">Drop files here</p>
+      <p class="drop-hint">or <span class="link">choose files</span>. PDF, Word, Markdown, CSV, JSON and common image formats, up to <span id="max-mb">50</span> MB each.</p>
+    </section>
+
+    <p class="notice" id="notice" role="status" hidden></p>
+
+    <ul class="rows" id="rows" aria-live="polite"></ul>
+
+    <div class="actions" id="actions" hidden>
+      <button type="button" class="primary" id="convert-all">Convert all</button>
+      <button type="button" class="quiet" id="clear">Clear list</button>
+    </div>
+  </main>
+
+  <footer>
+    <a href="/docs">API reference</a>
+  </footer>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
